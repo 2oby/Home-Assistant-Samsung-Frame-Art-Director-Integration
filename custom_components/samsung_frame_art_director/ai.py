@@ -10,8 +10,9 @@ import time
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any
 
-# Configure logging for standalone use
-logging.basicConfig(level=logging.INFO)
+# NOTE: do not call logging.basicConfig() here — this module is imported inside
+# Home Assistant, where configuring the root logger would clobber HA's logging
+# setup. Rely on the module logger; HA manages handlers/levels.
 _LOGGER = logging.getLogger(__name__)
 
 class ImageAnalyzer(ABC):
@@ -40,7 +41,9 @@ class GeminiAnalyzer(ImageAnalyzer):
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash"):
         self.api_key = api_key
         self.model_name = model
-        self.url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        # Pass the key via header (x-goog-api-key), not the query string, so it
+        # doesn't leak into logs/tracebacks that may include the request URL.
+        self.url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     async def analyze_image(self, image_data: bytes, prompt: str = "Describe this art") -> Dict[str, Any]:
         """Analyze image using Gemini Vision REST API."""
@@ -79,9 +82,11 @@ class GeminiAnalyzer(ImageAnalyzer):
             }
         }
 
+        headers = {"x-goog-api-key": self.api_key}
         try:
+            timeout = aiohttp.ClientTimeout(total=30)
             async with aiohttp.ClientSession() as session:
-                async with session.post(self.url, json=payload, timeout=30) as response:
+                async with session.post(self.url, json=payload, headers=headers, timeout=timeout) as response:
                     if response.status != 200:
                         error_text = await response.text()
                         _LOGGER.error(f"Gemini API Error {response.status}: {error_text}")

@@ -523,20 +523,43 @@ class SamsungFrameClient:
 
         return await asyncio.to_thread(_toggle)
 
-    async def async_delete_art(self, content_id: str) -> bool:
-        """Permanently delete an item from disk and DB."""
+    async def async_delete_art(self, content_id: str, allowed_dirs: Optional[list[str]] = None) -> bool:
+        """Permanently delete an item from disk and DB.
+
+        Files are only removed from disk when they live under ``allowed_dirs``
+        (the configured library/inbox folders); DB rows are always cleaned up.
+        This prevents a stray/hand-crafted content_id from deleting arbitrary
+        files owned by the Home Assistant process.
+        """
         if not self._db_path or not content_id:
             return False
-        
+
         await self._ensure_db()
+
+        allowed_real: list[str] = []
+        for d in (allowed_dirs or []):
+            try:
+                allowed_real.append(os.path.realpath(d))
+            except Exception:  # noqa: BLE001
+                continue
 
         def _delete():
             import sqlite3
             import os
+
+            def _is_allowed(candidate: str) -> bool:
+                if not allowed_real:
+                    return False
+                real = os.path.realpath(candidate)
+                return any(
+                    real == base or real.startswith(base + os.sep)
+                    for base in allowed_real
+                )
+
             try:
                 # 1. Resolve path (if it's a file path)
                 file_path = content_id if os.path.exists(content_id) else None
-                
+
                 with sqlite3.connect(self._db_path) as conn:
                     # If not explicitly a path, check DB for source_file or file_path
                     if not file_path:
@@ -547,14 +570,16 @@ class SamsungFrameClient:
                         row = conn.execute("SELECT source_file FROM art_library WHERE content_id=?", (content_id,)).fetchone()
                         if row: file_path = row[0]
 
-                    # 2. Delete File (Safety check: must be in allowable dirs or look like art)
-                    # We assume anything tracked in local_art is safe to delete if user requested it.
+                    # 2. Delete File (only within the allowed library/inbox dirs)
                     if file_path and os.path.exists(file_path):
-                        try:
-                            os.remove(file_path)
-                            _LOGGER.info("Deleted file: %s", file_path)
-                        except Exception as e:
-                            _LOGGER.warning("Failed to delete file %s: %s", file_path, e)
+                        if not _is_allowed(file_path):
+                            _LOGGER.warning("Refusing to delete file outside allowed dirs: %s", file_path)
+                        else:
+                            try:
+                                os.remove(file_path)
+                                _LOGGER.info("Deleted file: %s", file_path)
+                            except Exception as e:
+                                _LOGGER.warning("Failed to delete file %s: %s", file_path, e)
 
                     # 3. Delete from DB
                     conn.execute("DELETE FROM local_art WHERE file_path=?", (content_id,))
@@ -572,11 +597,35 @@ class SamsungFrameClient:
 
         return await asyncio.to_thread(_delete)
 
-    async def async_get_thumbnail(self, content_id: str) -> bytes | None:
-        """Get bytes for a thumbnail (local file) given an ID."""
+    async def async_get_thumbnail(self, content_id: str, allowed_dirs: Optional[list[str]] = None) -> bytes | None:
+        """Get bytes for a thumbnail (local file) given an ID.
+
+        ``allowed_dirs`` restricts which directories a file may be read from.
+        The thumbnail HTTP view is unauthenticated, so without this guard an
+        attacker could read any file the process can access (LFI). Callers must
+        pass the configured library/inbox directories; an empty allow-list
+        fails closed (nothing is served).
+        """
         if not self._db_path: return None
         await self._ensure_db()
-        
+
+        # Resolve the allow-list to canonical paths up front.
+        allowed_real: list[str] = []
+        for d in (allowed_dirs or []):
+            try:
+                allowed_real.append(os.path.realpath(d))
+            except Exception:  # noqa: BLE001
+                continue
+
+        def _is_allowed(candidate: str) -> bool:
+            if not allowed_real:
+                return False
+            real = os.path.realpath(candidate)
+            return any(
+                real == base or real.startswith(base + os.sep)
+                for base in allowed_real
+            )
+
         def _get():
             import sqlite3
             import os
@@ -593,8 +642,11 @@ class SamsungFrameClient:
                          # Maybe content_id IS the path?
                          if os.path.exists(content_id):
                              path = content_id
-                
+
                 if path and os.path.exists(path):
+                    if not _is_allowed(path):
+                        _LOGGER.warning("Thumbnail request rejected (outside allowed dirs): %s", path)
+                        return None
                     # In a real implementation, we'd resize this here and cache it!
                     # For now, return the full image (Dashboard will scale it, but bandwidth heavy)
                     with open(path, "rb") as f:
@@ -602,7 +654,7 @@ class SamsungFrameClient:
             except Exception as e:
                 _LOGGER.warning("Thumbnail fetch failed for %s: %s", content_id, e)
             return None
-            
+
         return await asyncio.to_thread(_get)
 
     async def async_get_library_data(self) -> dict:
@@ -725,23 +777,23 @@ class SamsungFrameClient:
             
         # Replaced "filtered" with new list for favorite filtering
         if source == "favorites":
-            # Filter down to only favorites
-            fav_filtered = []
-            try:
+            # Fetch favorite ids/paths off the event loop (blocking sqlite I/O).
+            def _fetch_favorites() -> tuple[set, set]:
                 import sqlite3
                 with sqlite3.connect(self._db_path) as conn:
                     cursor = conn.cursor()
-                    # Get all favorite content_ids or paths
                     rows_fav = cursor.execute("SELECT content_id FROM art_library WHERE is_favorite=1").fetchall()
-                    fav_ids = {r[0] for r in rows_fav}
                     rows_local_fav = cursor.execute("SELECT file_path FROM local_art WHERE is_favorite=1").fetchall()
-                    fav_paths = {r[0] for r in rows_local_fav}
-                    
-                    for f in filtered:
-                        if f['type'] == 'tv' and f['id'] in fav_ids:
-                            fav_filtered.append(f)
-                        elif f['type'] == 'local' and f['path'] in fav_paths:
-                            fav_filtered.append(f)
+                    return {r[0] for r in rows_fav}, {r[0] for r in rows_local_fav}
+
+            try:
+                fav_ids, fav_paths = await asyncio.to_thread(_fetch_favorites)
+                fav_filtered = []
+                for f in filtered:
+                    if f['type'] == 'tv' and f['id'] in fav_ids:
+                        fav_filtered.append(f)
+                    elif f['type'] == 'local' and f['path'] in fav_paths:
+                        fav_filtered.append(f)
                 filtered = fav_filtered
             except Exception as e:
                 _LOGGER.warning("Rotate(favorites): error filtering: %s", e)
@@ -1394,8 +1446,12 @@ class SamsungFrameClient:
 
         return await asyncio.to_thread(_process)
 
-    async def async_upload_image(self, image_bytes: bytes, matte: str = "none", source_file: Optional[str] = None) -> None:
-        """Upload preprocessed image to the TV and select it with optional matte."""
+    async def async_upload_image(self, image_bytes: bytes, matte: str = "none", source_file: Optional[str] = None, tags: Optional[str] = None) -> None:
+        """Upload preprocessed image to the TV and select it with optional matte.
+
+        ``tags`` (if given) are stored against the real content id returned by
+        the TV, so callers must not track a separate/guessed id afterwards.
+        """
         processed = await self.async_preprocess_image(image_bytes)
         _LOGGER.debug("Upload: processed image size=%s bytes for host=%s", len(processed), self._host)
 
@@ -1504,7 +1560,7 @@ class SamsungFrameClient:
 
             try:
                 # Track and finish
-                await self.async_track_art(new_content_id, source_file=source_file)
+                await self.async_track_art(new_content_id, tags=tags, source_file=source_file)
 
                 # Persist any refreshed token the async client picked up
                 if final_client:
@@ -1630,7 +1686,7 @@ class SamsungFrameClient:
                     res = await asyncio.wait_for(asyncio.to_thread(_upload_once), timeout=120)
                     _LOGGER.info("Upload success on host=%s (attempt %s, content_id=%s)", self._host, attempt, res)
                     if res:
-                        await self.async_track_art(res, source_file=source_file)
+                        await self.async_track_art(res, tags=tags, source_file=source_file)
                         self._fire_art_changed(res)
                     try:
                         # Confirm selection by logging current content id
@@ -1809,13 +1865,20 @@ class SamsungFrameClient:
         else:
             aged = list(to_consider)
 
-        # Apply max_items: keep the most recently displayed/created
+        # Apply max_items: keep the most recently displayed/created.
+        # This must run even without DB rows (e.g. the slideshow calls cleanup
+        # with only_integration_managed=False, so db_rows is empty). Otherwise
+        # max_items would be ignored and every candidate would be deleted,
+        # stripping the TV down to just the current image each rotation.
         ordered = list(aged)
-        if max_items is not None and db_rows:
-            def _sort_key(cid: str):
-                meta = db_rows.get(cid, {})
-                return meta.get("last_displayed_at") or meta.get("created_at") or ""
-            ordered = sorted(aged, key=_sort_key)  # oldest first
+        if max_items is not None:
+            if db_rows:
+                def _sort_key(cid: str):
+                    meta = db_rows.get(cid, {})
+                    return meta.get("last_displayed_at") or meta.get("created_at") or ""
+                ordered = sorted(aged, key=_sort_key)  # oldest first
+            # else: no timestamps available; fall back to the TV's available()
+            # order (roughly oldest-first) already captured in `aged`.
             # Determine how many to delete to reach the limit
             excess = max(0, len(on_tv_ids) - int(max_items))
             if excess > 0:

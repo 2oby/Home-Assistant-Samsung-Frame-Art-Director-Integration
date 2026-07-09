@@ -330,14 +330,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             found = True
             _LOGGER.debug("upload_art: invoking client on host=%s", getattr(client, "host", "?"))
             try:
-                await client.async_upload_image(image_bytes, matte=matte)
-                # Track and cleanup
-                # We assume the file uploaded is the basename
-                # Ideally async_upload_image would return the content_id/filename it uploaded.
-                from os.path import basename
-                remote_filename = basename(path)
-                await client.async_track_art(remote_filename, tags=tags)
-                
+                # Tags are stored against the real TV content id inside
+                # async_upload_image; do NOT track a guessed basename id here
+                # (that created a phantom on_tv row that rotation couldn't select).
+                await client.async_upload_image(image_bytes, matte=matte, tags=tags)
+
                 # Run automatic cleanup (defaults from const)
                 # We do this asynchronously to not block the service return too long, 
                 # though here we await it for simplicity as the user expects "done" state.
@@ -399,14 +396,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async for client in _resolve_clients(call):
             try:
                 if source == "folder":
-                    # Use provided path or default from options
-                    if not path:
-                         # Try config entry options if available
-                         # We need to find the entry for this client
-                         # This implies we lookup the entry ID.
-                         # Simplified: if path is missing, use default const
-                         path = "/media/frame/library"
-                    success = await client.async_rotate_from_folder(path, matte=matte)
+                    # Use provided path or the configured library dir as default.
+                    folder = path or entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR
+                    success = await client.async_rotate_from_folder(folder, matte=matte)
                     if success:
                         _LOGGER.info("rotate_art_now(folder) success on host=%s", getattr(client, "host", "?"))
                     else:
@@ -536,11 +528,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # New Favorites Services
     async def async_fav_handler(call: ServiceCall) -> None:
         stored = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-        if not stored: return
+        if not stored:
+            return
         client = stored.get(DATA_CLIENT)
-        if not client: return
-        
-        elif call.service == "toggle_favorite":
+        if not client:
+            return
+
+        if call.service == "toggle_favorite":
             content_id = call.data.get("content_id")
             if not content_id:
                 # Default to whatever is currently displayed on the TV.
@@ -563,7 +557,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         elif call.service == "delete_art":
             content_id = call.data.get("content_id")
             if content_id:
-                success = await client.async_delete_art(content_id)
+                allowed_dirs = [
+                    entry.options.get(CONF_LIBRARY_DIR) or DEFAULT_LIBRARY_DIR,
+                    entry.options.get(CONF_INBOX_DIR) or DEFAULT_INBOX_DIR,
+                ]
+                success = await client.async_delete_art(content_id, allowed_dirs=allowed_dirs)
                 if success:
                     persistent_notification.async_create(
                         hass,
@@ -802,6 +800,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         stored = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
         if stored and (client := stored.get(DATA_CLIENT)):
             await client.async_disconnect()
+
+        # Once the last entry is gone, drop the domain-level services so they
+        # don't linger pointing at a removed entry's closure.
+        if not hass.data.get(DOMAIN):
+            for service in (
+                "set_artmode", "upload_art", "art_diagnostics", "rotate_art_now",
+                "cleanup_storage", "process_inbox", "sync_library", "purge_database",
+                "toggle_favorite", "delete_art", "rotate_favorites", "change_gallery_page",
+            ):
+                if hass.services.has_service(DOMAIN, service):
+                    hass.services.async_remove(DOMAIN, service)
 
     return unload_ok
 
