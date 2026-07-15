@@ -45,16 +45,15 @@ class SamsungFrameThumbnailView(HomeAssistantView):
 
     async def get(self, request: web.Request, content_id: str) -> web.Response:
         """Handle GET request for thumbnail."""
-        # Find loaded config entry
-        entries = self.hass.config_entries.async_entries(DOMAIN)
-        if not entries:
-            return web.Response(status=HTTPStatus.NOT_FOUND)
-
-        # Use the first loaded one to reach a DB/client; path is validated
-        # against the allow-list below regardless of which client answers.
-        entry = entries[0]
-        data = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
-        client = data.get(DATA_CLIENT) if data else None
+        # Use the first *loaded* entry's client to reach the (shared) DB; the
+        # path is validated against the allow-list regardless of which client
+        # answers. entries[0] alone would break when the first entry is
+        # unloaded but another one is running.
+        client = None
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            data = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            if data and (client := data.get(DATA_CLIENT)):
+                break
         if not client:
              return web.Response(status=HTTPStatus.NOT_FOUND)
 

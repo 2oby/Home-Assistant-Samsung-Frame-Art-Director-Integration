@@ -34,7 +34,8 @@ async def async_setup_entry(
         
         # 1. Get Filters from HA States
         filter_state = hass.states.get("text.samsung_frame_slideshow_filter")
-        search_query = filter_state.state.lower() if filter_state and filter_state.state not in ("unknown", "unavailable", "None") else ""
+        raw_filter = filter_state.state if filter_state else None
+        search_query = raw_filter.lower() if raw_filter and raw_filter not in ("unknown", "unavailable") else ""
         
         fav_switch = hass.states.get("switch.samsung_frame_gallery_favorites_only")
         fav_only = fav_switch and fav_switch.state == "on"
