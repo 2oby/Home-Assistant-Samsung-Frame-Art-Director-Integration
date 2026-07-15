@@ -15,6 +15,22 @@ from typing import Optional, Dict, Any
 # setup. Rely on the module logger; HA manages handlers/levels.
 _LOGGER = logging.getLogger(__name__)
 
+
+def _guess_mime(image_bytes: bytes) -> str:
+    """Best-effort image MIME from magic bytes.
+
+    The inbox accepts jpg/png/webp and passes the raw file bytes to the AI
+    provider, so declaring the correct type avoids the API rejecting or
+    misreading a PNG/WebP labelled as JPEG.
+    """
+    if image_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
 class ImageAnalyzer(ABC):
     """Abstract base class for AI image analyzers."""
 
@@ -70,7 +86,7 @@ class GeminiAnalyzer(ImageAnalyzer):
                     {"text": structured_prompt},
                     {
                         "inline_data": {
-                            "mime_type": "image/jpeg", # Assuming JPEG/PNG, API handles generic well usually, but we stick to jpeg/png
+                            "mime_type": _guess_mime(image_data),
                             "data": b64_image
                         }
                     }
@@ -139,7 +155,8 @@ class OpenAIAnalyzer(ImageAnalyzer):
         try:
             # OpenAI requires base64 encoded image
             b64_image = base64.b64encode(image_bytes).decode('utf-8')
-            
+            mime = _guess_mime(image_bytes)
+
             response = await self._client.chat.completions.create(
                 model=self.model_name,
                 messages=[
@@ -150,7 +167,7 @@ class OpenAIAnalyzer(ImageAnalyzer):
                             {
                                 "type": "image_url",
                                 "image_url": {
-                                    "url": f"data:image/jpeg;base64,{b64_image}"
+                                    "url": f"data:{mime};base64,{b64_image}"
                                 }
                             },
                         ],
@@ -158,8 +175,10 @@ class OpenAIAnalyzer(ImageAnalyzer):
                 ],
                 max_tokens=300,
             )
-            
+
             text = response.choices[0].message.content
+            if not text:
+                return {"error": "Empty response", "provider": "OpenAI"}
             tags = [t.strip().lower() for t in text.replace("\n", ",").split(",") if t.strip()]
             
             duration = time.time() - start_time

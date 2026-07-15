@@ -153,6 +153,9 @@ class SamsungFrameClient:
 
     def _fire_art_changed(self, content_id) -> None:
         """Fire an HA event when the displayed artwork changes (automation hook)."""
+        # Invalidate the cached preview so the image entity reflects the new
+        # artwork promptly instead of serving the stale (up to 5s) cache.
+        self._art_preview_cache_time = 0
         try:
             self.hass.bus.async_fire(
                 f"{DOMAIN}_art_changed",
